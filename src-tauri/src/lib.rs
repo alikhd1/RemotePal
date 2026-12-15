@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod biometric;
 pub mod connections;
+pub mod diskusage;
 pub mod forwards;
 pub mod keys;
 pub mod local;
@@ -24,6 +25,7 @@ pub fn run() {
         .manage(forwards::Forwards::default())
         .manage(ai::AiState::default())
         .manage(local::LocalSessions::default())
+        .manage(diskusage::DiskScans::default())
         .invoke_handler(tauri::generate_handler![
             ssh::ssh_connect,
             ssh::ssh_write,
@@ -96,6 +98,10 @@ pub fn run() {
             local::local_close,
             local::local_shells,
             local::local_info,
+            diskusage::disk_scan,
+            diskusage::disk_scan_cancel,
+            diskusage::disk_delete,
+            diskusage::disk_cleanup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

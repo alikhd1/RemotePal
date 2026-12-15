@@ -9,6 +9,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { KeyRound } from "lucide-react";
 import FileBrowser from "./FileBrowser";
 import ForwardsPanel from "./ForwardsPanel";
+import DiskUsage from "./DiskUsage";
 import AiPanel from "./AiPanel";
 import ServerInfoBar from "./ServerInfoBar";
 import ComposeBar from "./ComposeBar";
@@ -56,6 +57,8 @@ interface Props {
   showForwards: boolean;
   showSnippets: boolean;
   showAi: boolean;
+  showDisk: boolean;
+  onToggleDisk: () => void;
   /** answer the remote's password prompts with the saved password */
   autoPassword: boolean;
   /** this tab has more than one pane, so this one can be closed on its own */
@@ -78,6 +81,8 @@ function TerminalPane({
   showForwards,
   showSnippets,
   showAi,
+  showDisk,
+  onToggleDisk,
   autoPassword,
   canClosePane,
   meta,
@@ -561,7 +566,11 @@ function TerminalPane({
         meta={meta}
         active={active && !disconnected}
         onClose={canClosePane ? onClose : undefined}
+        onOpenDisk={onToggleDisk}
       />
+      {showDisk && !disconnected && (
+        <DiskUsage sessionId={id} meta={meta} onClose={onToggleDisk} />
+      )}
       <div className="term-row">
         <div ref={containerRef} className="term-container" />
         {showFiles && <FileBrowser sessionId={id} active={active} />}

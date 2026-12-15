@@ -77,7 +77,7 @@ pub(crate) async fn sftp_for_maps(
 
 /// Single-quote a path for the remote shell. Names come from a remote
 /// listing, so they are untrusted input to a command line.
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     // close the quote, add an escaped one, reopen: ' -> '\''
     format!("'{}'", s.replace('\'', r"'\''"))
 }

@@ -41,6 +41,8 @@ interface Props {
   /** only offered when the tab has more than one pane — closing the last
    *  one would really be closing the tab, which the tab's own X does */
   onClose?: () => void;
+  /** open the disk usage view */
+  onOpenDisk?: () => void;
 }
 
 const POLL_MS = 5000;
@@ -67,7 +69,7 @@ function fmtUptime(secs: number): string {
   return `${m}m`;
 }
 
-function ServerInfoBar({ sessionId, meta, active, onClose }: Props) {
+function ServerInfoBar({ sessionId, meta, active, onClose, onOpenDisk }: Props) {
   const [stats, setStats] = useState<Stats | null>(null);
   const [cpuPct, setCpuPct] = useState<number | null>(null);
   const [rates, setRates] = useState<{ rx: number; tx: number } | null>(null);
@@ -169,8 +171,9 @@ function ServerInfoBar({ sessionId, meta, active, onClose }: Props) {
 
       {diskPct !== null && stats && (
         <span
-          className="si-item"
-          title={`Disk /: ${fmtBytes(stats.diskUsedKb)} of ${fmtBytes(stats.diskTotalKb)} used`}
+          className={"si-item" + (onOpenDisk ? " si-link" : "")}
+          title={`Disk /: ${fmtBytes(stats.diskUsedKb)} of ${fmtBytes(stats.diskTotalKb)} used${onOpenDisk ? " — click to see what's using it" : ""}`}
+          onClick={onOpenDisk}
         >
           <HardDrive size={12} className="si-icon" />
           {fmtBytes(stats.diskTotalKb)}

@@ -5,6 +5,7 @@ import {
   Cloud,
   Columns2,
   FolderClosed,
+  HardDrive,
   KeyRound,
   Network,
   Plus,
@@ -62,6 +63,7 @@ function App() {
   // panel visibility, keyed by paneId (stable across reconnects)
   const [filesOpen, setFilesOpen] = useState<Set<string>>(new Set());
   const [forwardsOpen, setForwardsOpen] = useState<Set<string>>(new Set());
+  const [diskOpen, setDiskOpen] = useState<Set<string>>(new Set());
   const [snippetsOpen, setSnippetsOpen] = useState<Set<string>>(new Set());
   const [aiOpen, setAiOpen] = useState<Set<string>>(new Set());
   const [autoPwOpen, setAutoPwOpen] = useState<Set<string>>(new Set());
@@ -237,6 +239,7 @@ function App() {
     for (const setter of [
       setFilesOpen,
       setForwardsOpen,
+      setDiskOpen,
       setSnippetsOpen,
       setAiOpen,
       setAutoPwOpen,
@@ -565,6 +568,16 @@ function App() {
               </button>
               <button
                 className={
+                  "files-toggle" + (diskOpen.has(activePaneId) ? " active" : "")
+                }
+                title="Disk usage: what's filling this server's disk"
+                onClick={() => toggleIn(setDiskOpen, activePaneId)}
+              >
+                <HardDrive size={15} />
+                Disk
+              </button>
+              <button
+                className={
                   "files-toggle icon-only" +
                   (autoPwOpen.has(activePaneId) ? " active" : "")
                 }
@@ -677,6 +690,8 @@ function App() {
                     showForwards={forwardsOpen.has(pane.paneId)}
                     showSnippets={snippetsOpen.has(pane.paneId)}
                     showAi={aiOpen.has(pane.paneId)}
+                    showDisk={diskOpen.has(pane.paneId)}
+                    onToggleDisk={() => toggleIn(setDiskOpen, pane.paneId)}
                     autoPassword={autoPwOpen.has(pane.paneId)}
                     canClosePane={leaves(t.root).length > 1}
                     meta={pane.meta}
