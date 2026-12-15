@@ -377,6 +377,18 @@ pub async fn exec_capture_capped(
     timeout: std::time::Duration,
     max_bytes: usize,
 ) -> Result<ExecCapture, String> {
+    exec_capture_streaming(handle, command, timeout, max_bytes, &mut |_| {}).await
+}
+
+/// `exec_capture_capped`, also handing each stderr chunk to `on_stderr`
+/// as it arrives, for commands that report progress there.
+pub async fn exec_capture_streaming(
+    handle: &SshHandle,
+    command: &str,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+    on_stderr: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<ExecCapture, String> {
     let mut channel = handle
         .channel_open_session()
         .await
@@ -415,6 +427,7 @@ pub async fn exec_capture_capped(
                 append(&mut stdout, n, data, &mut truncated);
             }
             Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                on_stderr(data);
                 let n = stdout.len();
                 append(&mut stderr, n, data, &mut truncated);
             }

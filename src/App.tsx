@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import ConnectForm from "./ConnectForm";
+import { DiskScanBadge } from "./DiskUsage";
 import TerminalPane from "./TerminalPane";
 import LocalTerminal from "./LocalTerminal";
 import S3Browser from "./S3Browser";
@@ -575,6 +576,13 @@ function App() {
               >
                 <HardDrive size={15} />
                 Disk
+                <DiskScanBadge
+                  sessionId={
+                    activeTab?.kind === "ssh"
+                      ? findPane(activeTab.root, activePaneId)?.sshId
+                      : undefined
+                  }
+                />
               </button>
               <button
                 className={

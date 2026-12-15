@@ -25,6 +25,17 @@ import {
   ZoomIn,
 } from "lucide-react";
 import type { SessionMeta } from "./SnippetsPanel";
+import {
+  cancelScan,
+  clearScanError,
+  fmtEta,
+  scanProgress,
+  setScanResult,
+  setViewing,
+  startScan,
+  useDiskJob,
+  useNow,
+} from "./diskScanStore";
 
 interface SizedPath {
   path: string;
@@ -46,7 +57,7 @@ interface FsInfo {
   availKb: number;
   mount: string;
 }
-interface DiskScan {
+export interface DiskScan {
   root: string;
   fs: FsInfo | null;
   totalKb: number;
@@ -65,8 +76,6 @@ interface Props {
   onClose: () => void;
 }
 
-// the last scan per session survives closing the view
-const lastScans = new Map<number, DiskScan>();
 
 // ---------- formatting ----------
 
@@ -75,6 +84,10 @@ function fmtKb(kb: number): string {
   if (kb >= 1024 * 1024) return `${(kb / 1024 / 1024).toFixed(1)} GB`;
   if (kb >= 1024) return `${Math.round(kb / 1024)} MB`;
   return `${Math.round(kb)} KB`;
+}
+
+function fmtElapsed(s: number): string {
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
 }
 
 function pct(part: number, whole: number): string {
@@ -362,6 +375,38 @@ function buildSuggestions(scan: DiskScan): Suggestion[] {
     .sort((a, b) => b.kb - a.kb);
 }
 
+// ---------- scan indicator ----------
+
+/** Small marker for the toolbar and the terminal's info bar: a spinner
+ *  and percent while this session's scan runs, a dot when a finished one
+ *  hasn't been looked at. Renders nothing otherwise. */
+export function DiskScanBadge({ sessionId }: { sessionId: number | undefined }) {
+  const job = useDiskJob(sessionId);
+  const now = useNow(!!job?.scanning, 1000);
+  if (!job) return null;
+  if (job.scanning) {
+    const { fraction, etaSec } = scanProgress(job, now);
+    return (
+      <span
+        className="du-badge-run"
+        title={`Scanning ${job.path}${etaSec !== null ? ` — ${fmtEta(etaSec)}` : ""}`}
+      >
+        <Loader2 size={11} className="du-spin" />
+        {fraction !== null && `${Math.round(fraction * 100)}%`}
+      </span>
+    );
+  }
+  if (job.unseen) {
+    return (
+      <span
+        className={"du-badge-dot" + (job.error ? " err" : "")}
+        title={job.error ? "Disk scan failed — open to see why" : "Disk scan finished — open to see it"}
+      />
+    );
+  }
+  return null;
+}
+
 // ---------- component ----------
 
 type SideTab = "suggest" | "types" | "files";
@@ -376,27 +421,54 @@ interface Pending {
 }
 
 function DiskUsage({ sessionId, meta, onClose }: Props) {
-  const [scan, setScan] = useState<DiskScan | null>(() => lastScans.get(sessionId) ?? null);
-  const [path, setPath] = useState(() => lastScans.get(sessionId)?.root ?? "/");
-  const [sudo, setSudo] = useState(() => lastScans.get(sessionId)?.usedSudo ?? meta.user !== "root");
-  const [scanning, setScanning] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
+  // the scan itself lives in diskScanStore, so it keeps running (and its
+  // result keeps) while this dialog is closed
+  const job = useDiskJob(sessionId);
+  const scan = job?.result ?? null;
+  const scanning = job?.scanning ?? false;
+  const now = useNow(scanning, 500);
+  const elapsed = job ? Math.max(0, Math.floor((now - job.startedAt) / 1000)) : 0;
+  const progress = job ? scanProgress(job, now) : { fraction: null, etaSec: null };
+  const [path, setPath] = useState(() => job?.path ?? "/");
+  const [sudo, setSudo] = useState(() => scan?.usedSudo ?? meta.user !== "root");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [view, setView] = useState<string>(() => lastScans.get(sessionId)?.root ?? "/");
+  const [view, setView] = useState<string>(() => scan?.root ?? "/");
   const [selected, setSelected] = useState<TNode | null>(null);
   const [hover, setHover] = useState<TNode | null>(null);
   const [side, setSide] = useState<SideTab>("suggest");
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<Set<string>>(new Set());
-  const scanIdRef = useRef<string | null>(null);
   const mapRef = useRef<HTMLDivElement>(null);
   const [mapSize, setMapSize] = useState({ w: 0, h: 0 });
 
   useEffect(() => {
-    if (scan) lastScans.set(sessionId, scan);
-  }, [scan, sessionId]);
+    setViewing(sessionId, true);
+    return () => setViewing(sessionId, false);
+  }, [sessionId]);
+
+  // a new scan (not a delete trimming the old one) starts the view over
+  const seq = job?.seq ?? 0;
+  const firstSeq = useRef(seq);
+  useEffect(() => {
+    if (seq === firstSeq.current) return;
+    firstSeq.current = seq;
+    if (job?.result) {
+      setPath(job.result.root);
+      setView(job.result.root);
+    }
+    setSelected(null);
+    setDone(new Set());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seq]);
+
+  useEffect(() => {
+    if (job?.error) {
+      setError(job.error);
+      clearScanError(sessionId);
+    }
+  }, [job?.error, sessionId]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -416,52 +488,10 @@ function DiskUsage({ sessionId, meta, onClose }: Props) {
     return () => ro.disconnect();
   }, [scan]);
 
-  useEffect(() => {
-    if (!scanning) return;
-    const t0 = Date.now();
-    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - t0) / 1000)), 500);
-    return () => clearInterval(timer);
-  }, [scanning]);
-
-  // cancel a scan still running when the view closes
-  useEffect(
-    () => () => {
-      if (scanIdRef.current) invoke("disk_scan_cancel", { scanId: scanIdRef.current }).catch(() => {});
-    },
-    [],
-  );
-
-  async function runScan(target: string) {
-    const p = target.trim() || "/";
-    const scanId = `${sessionId}-${Date.now().toString(36)}`;
-    scanIdRef.current = scanId;
-    setScanning(true);
-    setElapsed(0);
+  function runScan(target: string) {
     setError(null);
     setNotice(null);
-    try {
-      const s = await invoke<DiskScan>("disk_scan", {
-        id: sessionId,
-        path: p,
-        sudo,
-        scanId,
-        maxDepth: 12,
-      });
-      setScan(s);
-      setPath(s.root);
-      setView(s.root);
-      setSelected(null);
-      setDone(new Set());
-    } catch (e) {
-      if (String(e) !== "cancelled") setError(String(e));
-    } finally {
-      scanIdRef.current = null;
-      setScanning(false);
-    }
-  }
-
-  function cancelScan() {
-    if (scanIdRef.current) invoke("disk_scan_cancel", { scanId: scanIdRef.current }).catch(() => {});
+    startScan(sessionId, target, sudo);
   }
 
   function openInTerminal() {
@@ -517,7 +547,7 @@ function DiskUsage({ sessionId, meta, onClose }: Props) {
           sudo: scan.usedSudo,
         }),
       onDone: () => {
-        setScan((s) => (s ? removeFromScan(s, items) : s));
+        setScanResult(sessionId, removeFromScan(scan, items));
         setDone((d) => new Set([...d, ...ids]));
         if (selected && items.some((i) => i.path === selected.path || isInside(selected.path, i.path)))
           setSelected(null);
@@ -642,7 +672,7 @@ function DiskUsage({ sessionId, meta, onClose }: Props) {
               as root
             </label>
             {scanning ? (
-              <button type="button" onClick={cancelScan}>
+              <button type="button" onClick={() => cancelScan(sessionId)}>
                 <X size={14} /> Cancel
               </button>
             ) : (
@@ -675,15 +705,34 @@ function DiskUsage({ sessionId, meta, onClose }: Props) {
           </div>
         )}
 
-        {scanning && (
+        {scanning && job && (
           <div className="du-empty">
             <Loader2 size={28} className="du-spin" />
             <div>
-              Scanning <strong>{path}</strong>… {elapsed}s
+              Scanning <strong>{job.path}</strong>…
+            </div>
+            {progress.fraction !== null && (
+              <div className="du-progress">
+                <div className="du-bar du-bar-wide">
+                  <div className="du-bar-fill" style={{ width: `${progress.fraction * 100}%` }} />
+                </div>
+                <span>{Math.round(progress.fraction * 100)}%</span>
+              </div>
+            )}
+            <div className="du-dim">
+              {fmtKb(job.doneKb)} counted · {fmtElapsed(elapsed)}
+              {progress.etaSec !== null
+                ? ` · ${fmtEta(progress.etaSec)}`
+                : progress.fraction === null
+                  ? " · no estimate for a folder scanned the first time"
+                  : " · estimating…"}
             </div>
             <div className="du-dim">
-              Large disks take a few minutes. Only a summary comes back, so it's light on the connection.
+              It runs in the background: close this and keep working. The Disk button shows when it's done.
             </div>
+            <button type="button" className="accent-btn" onClick={onClose}>
+              Keep working
+            </button>
           </div>
         )}
 

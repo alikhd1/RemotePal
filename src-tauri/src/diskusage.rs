@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
-use crate::ssh::{exec_capture_capped, SshHandle, SshSessions};
+use crate::ssh::{exec_capture_capped, exec_capture_streaming, SshHandle, SshSessions};
 
 const SCAN_SCRIPT: &str = include_str!("diskscan.sh");
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -61,6 +61,75 @@ pub struct FsInfo {
     pub used_kb: u64,
     pub avail_kb: u64,
     pub mount: String,
+}
+
+/// `disk-scan-progress` event payload. `total_kb` is the filesystem's
+/// used space when the scan starts at its mount point (so it covers
+/// everything du will count), otherwise 0 = unknown.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgress {
+    pub scan_id: String,
+    pub done_kb: u64,
+    pub total_kb: u64,
+}
+
+/// Turns the script's streamed stderr into progress numbers. Chunks can
+/// split lines, so it keeps the unfinished tail between calls.
+pub struct ProgressParser {
+    root: String,
+    buf: String,
+    pub done_kb: u64,
+    pub total_kb: u64,
+}
+
+impl ProgressParser {
+    pub fn new(root: &str) -> Self {
+        Self {
+            root: root.trim_end_matches('/').to_string(),
+            buf: String::new(),
+            done_kb: 0,
+            total_kb: 0,
+        }
+    }
+
+    /// Feed a chunk; true when the numbers changed.
+    pub fn feed(&mut self, data: &[u8]) -> bool {
+        self.buf.push_str(&String::from_utf8_lossy(data));
+        let mut changed = false;
+        while let Some(nl) = self.buf.find('\n') {
+            let line: String = self.buf.drain(..=nl).collect();
+            let f: Vec<&str> = line.trim_end().split('\t').collect();
+            match f.as_slice() {
+                ["P", kb] => {
+                    self.done_kb = num(Some(kb));
+                    changed = true;
+                }
+                ["M", _total, used, _avail, mount] => {
+                    let mount = mount.trim_end_matches('/');
+                    if mount == self.root {
+                        self.total_kb = num(Some(used));
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // a stray line without newline can't grow forever
+        if self.buf.len() > 64 * 1024 {
+            self.buf.clear();
+        }
+        changed
+    }
+}
+
+/// stderr minus the script's own progress lines, for error messages
+fn without_progress(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|l| !l.starts_with("P\t") && !l.starts_with("M\t"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -196,6 +265,7 @@ fn sudo_hint(stderr: &str) -> String {
 /// still count everything below).
 #[tauri::command]
 pub async fn disk_scan(
+    app: AppHandle,
     state: State<'_, SshSessions>,
     scans: State<'_, DiskScans>,
     id: u32,
@@ -228,8 +298,21 @@ pub async fn disk_scan(
         .insert(scan_id.clone(), notify.clone());
 
     let started = Instant::now();
+    let mut progress = ProgressParser::new(&path);
+    let mut on_stderr = |data: &[u8]| {
+        if progress.feed(data) {
+            let _ = app.emit(
+                "disk-scan-progress",
+                ScanProgress {
+                    scan_id: scan_id.clone(),
+                    done_kb: progress.done_kb,
+                    total_kb: progress.total_kb,
+                },
+            );
+        }
+    };
     let result = tokio::select! {
-        r = exec_capture_capped(&handle, &cmd, SCAN_TIMEOUT, SCAN_MAX_BYTES) => Some(r),
+        r = exec_capture_streaming(&handle, &cmd, SCAN_TIMEOUT, SCAN_MAX_BYTES, &mut on_stderr) => Some(r),
         _ = notify.notified() => None,
     };
     scans.cancels.lock().unwrap().remove(&scan_id);
@@ -258,7 +341,7 @@ pub async fn disk_scan(
         return Err("the scan result was too large; scan a smaller folder".into());
     }
     if cap.stdout.trim().is_empty() {
-        let msg = sudo_hint(&cap.stderr);
+        let msg = sudo_hint(&without_progress(&cap.stderr));
         return Err(if msg.is_empty() {
             format!("the scan failed (exit {})", cap.exit_code)
         } else {
@@ -459,6 +542,20 @@ mod tests {
         assert!(delete_refusal("/home/ali/proj/node_modules").is_none());
         assert!(delete_refusal("/var/log/old.log.1").is_none());
         assert!(delete_refusal("/usrlocal/x").is_none());
+    }
+
+    #[test]
+    fn progress_survives_split_chunks() {
+        let mut p = ProgressParser::new("/");
+        assert!(p.feed(b"M\t100\t80\t20\t/\nP\t1"));
+        assert_eq!(p.total_kb, 80);
+        assert!(p.feed(b"23\nP\t456\n"));
+        assert_eq!(p.done_kb, 456);
+        // a subfolder of the mount has no known total
+        let mut q = ProgressParser::new("/srv/x/");
+        q.feed(b"M\t100\t80\t20\t/\n");
+        assert_eq!(q.total_kb, 0);
+        assert_eq!(without_progress("M\t1\t2\t3\t/\nsudo: nope\nP\t5"), "sudo: nope");
     }
 
     #[test]

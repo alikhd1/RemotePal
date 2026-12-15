@@ -3703,3 +3703,34 @@ body,
   color: var(--fg);
   word-break: break-all;
 }
+
+.du-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.du-bar-wide {
+  width: 320px;
+}
+
+.du-badge-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 4px;
+  font-size: 10.5px;
+  color: var(--accent);
+}
+
+.du-badge-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: 4px;
+  background: var(--ok);
+  border-radius: 50%;
+}
+
+.du-badge-dot.err {
+  background: var(--danger);
+}

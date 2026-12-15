@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { SessionMeta } from "./SnippetsPanel";
 import OsIcon, { osLabel } from "./osIcons";
+import { DiskScanBadge } from "./DiskUsage";
 import {
   Activity,
   Clock,
@@ -178,6 +179,7 @@ function ServerInfoBar({ sessionId, meta, active, onClose, onOpenDisk }: Props) 
           <HardDrive size={12} className="si-icon" />
           {fmtBytes(stats.diskTotalKb)}
           <span className="si-dim">({Math.round(diskPct)}%)</span>
+          <DiskScanBadge sessionId={sessionId} />
         </span>
       )}
 

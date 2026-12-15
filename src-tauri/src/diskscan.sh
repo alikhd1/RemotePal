@@ -10,6 +10,8 @@
 #   E  ext  kb  count      totals per file extension
 #   S  kind  kb  path      cleanup candidates (build leftovers, caches...)
 #   X  n                   du errors (mostly permission denied)
+# and while scanning, on stderr:
+#   P  kb                  file KB counted so far (every 5000 entries)
 # Only POSIX sh + mawk-compatible awk (the Ubuntu default awk is mawk), and
 # it travels base64-encoded, so quoting is never an issue.
 #
@@ -21,7 +23,10 @@ R=$(printf %s "$1" | sed "s#/*\$##")
 MAXDEPTH=${2:-12}
 [ -d "$R" ] || { printf "E\tnot a directory: %s\n" "$R"; exit 2; }
 
-df -kP "$R" 2>/dev/null | awk "NR==2{printf \"M\t%s\t%s\t%s\t%s\n\", \$2, \$3, \$4, \$6}"
+# also on stderr, which streams while the scan runs: with P below it
+# gives the app a progress bar and a time estimate
+M=$(df -kP "$R" 2>/dev/null | awk "NR==2{printf \"M\t%s\t%s\t%s\t%s\", \$2, \$3, \$4, \$6}")
+[ -n "$M" ] && { printf "%s\n" "$M"; printf "%s\n" "$M" >&2; }
 
 ( du -akx -- "$R" 2>&1 >&3 | wc -l | awk "{print \"X\t\" \$1}" >&3 ) 3>&1 |
 awk -v R="$R" -v MAXDEPTH="$MAXDEPTH" "$(cat <<"AWK"
@@ -50,6 +55,7 @@ function cand(kind, kb, p) {
 $1 == "X" && NF == 2 && index($0, "/") == 0 { errs = $2; next }
 {
   tab = index($0, "\t"); if (tab == 0) next
+  if (++seen % 5000 == 0) { printf "P\t%.0f\n", donekb > "/dev/stderr"; fflush("/dev/stderr") }
   kb = substr($0, 1, tab - 1) + 0
   p = substr($0, tab + 1)
   name = p; sub(/.*\//, "", name)
@@ -85,6 +91,7 @@ $1 == "X" && NF == 2 && index($0, "/") == 0 { errs = $2; next }
   }
 
   # a file (or an empty folder, which costs nothing either way)
+  donekb += kb
   if (name == "Cargo.toml") cargo[par] = 1
   else if (name == "pyvenv.cfg") venv[par] = 1
   if (p ~ /^\/var\/log\// && name ~ /(\.[0-9]+|\.gz|\.xz|\.bz2|\.zst|\.old)$/) { rotkb += kb; rotn++ }
