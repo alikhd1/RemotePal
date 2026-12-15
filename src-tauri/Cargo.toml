@@ -1,6 +1,6 @@
 [package]
 name = "remotepal"
-version = "0.3.8"
+version = "0.3.9"
 description = "RemotePal SSH manager"
 authors = ["Ali khandi <alikhandi@gmail.com>"]
 license = "MIT"
