@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Activity,
   Bot,
   Cloud,
   Columns2,
@@ -67,6 +68,7 @@ function App() {
   const [diskOpen, setDiskOpen] = useState<Set<string>>(new Set());
   const [snippetsOpen, setSnippetsOpen] = useState<Set<string>>(new Set());
   const [aiOpen, setAiOpen] = useState<Set<string>>(new Set());
+  const [toolsOpen, setToolsOpen] = useState<Set<string>>(new Set());
   const [autoPwOpen, setAutoPwOpen] = useState<Set<string>>(new Set());
   const [theme, setTheme] = useState(currentTheme());
   const [splitError, setSplitError] = useState<string | null>(null);
@@ -120,6 +122,16 @@ function App() {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const mod = e.metaKey || e.ctrlKey;
+      // Ctrl+Alt+B (Cmd+Alt+B): show or hide the server tools sidebar
+      if (mod && e.altKey && e.code === "KeyB") {
+        const t = tabs.find((x) => x.key === active);
+        if (t?.kind === "ssh") {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleIn(setToolsOpen, t.activePaneId);
+        }
+        return;
+      }
       if (mod && !e.altKey && /^[1-9]$/.test(e.key)) {
         if (tabs.length === 0) return;
         e.preventDefault();
@@ -243,6 +255,7 @@ function App() {
       setDiskOpen,
       setSnippetsOpen,
       setAiOpen,
+      setToolsOpen,
       setAutoPwOpen,
     ]) {
       setter((prev) => {
@@ -617,6 +630,17 @@ function App() {
                 <Bot size={16} />
                 AI Copilot
               </button>
+              <button
+                className={
+                  "files-toggle" +
+                  (toolsOpen.has(activePaneId) ? " active" : "")
+                }
+                title="Server tools: monitor, processes, services, Docker, network (Ctrl+Alt+B)"
+                onClick={() => toggleIn(setToolsOpen, activePaneId)}
+              >
+                <Activity size={15} />
+                Tools
+              </button>
             </>
           )}
         </div>
@@ -698,6 +722,8 @@ function App() {
                     showForwards={forwardsOpen.has(pane.paneId)}
                     showSnippets={snippetsOpen.has(pane.paneId)}
                     showAi={aiOpen.has(pane.paneId)}
+                    showTools={toolsOpen.has(pane.paneId)}
+                    onToggleTools={() => toggleIn(setToolsOpen, pane.paneId)}
                     showDisk={diskOpen.has(pane.paneId)}
                     onToggleDisk={() => toggleIn(setDiskOpen, pane.paneId)}
                     autoPassword={autoPwOpen.has(pane.paneId)}

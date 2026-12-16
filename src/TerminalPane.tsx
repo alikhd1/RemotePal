@@ -10,6 +10,7 @@ import { KeyRound } from "lucide-react";
 import FileBrowser from "./FileBrowser";
 import ForwardsPanel from "./ForwardsPanel";
 import DiskUsage from "./DiskUsage";
+import ToolsPanel, { ToolRail, type ToolKey } from "./ToolsPanel";
 import AiPanel from "./AiPanel";
 import ServerInfoBar from "./ServerInfoBar";
 import ComposeBar from "./ComposeBar";
@@ -58,6 +59,8 @@ interface Props {
   showSnippets: boolean;
   showAi: boolean;
   showDisk: boolean;
+  showTools: boolean;
+  onToggleTools: () => void;
   onToggleDisk: () => void;
   /** answer the remote's password prompts with the saved password */
   autoPassword: boolean;
@@ -83,6 +86,8 @@ function TerminalPane({
   showAi,
   showDisk,
   onToggleDisk,
+  showTools,
+  onToggleTools,
   autoPassword,
   canClosePane,
   meta,
@@ -114,6 +119,19 @@ function TerminalPane({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [disconnected, setDisconnected] = useState(false);
+  /// which tool page the right-edge strip shows (last one used is kept)
+  const [tool, setTool] = useState<ToolKey>(
+    () => (localStorage.getItem("rp.tools.tab") as ToolKey) || "monitor",
+  );
+  function pickTool(k: ToolKey) {
+    localStorage.setItem("rp.tools.tab", k);
+    if (showTools && tool === k) {
+      onToggleTools();
+      return;
+    }
+    setTool(k);
+    if (!showTools) onToggleTools();
+  }
   // read by the data handler, which is bound once per session
   const deadRef = useRef(false);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
@@ -559,7 +577,11 @@ function TerminalPane({
         <SnippetsPanel sessionId={id} meta={meta} allSessions={allSessions} />
       )}
       {showForwards && (
-        <ForwardsPanel sessionId={id} savedConnId={savedConnId} />
+        <ForwardsPanel
+          sessionId={id}
+          savedConnId={savedConnId}
+          serverName={meta.name || meta.host}
+        />
       )}
       <ServerInfoBar
         sessionId={id}
@@ -576,6 +598,18 @@ function TerminalPane({
         {showFiles && <FileBrowser sessionId={id} active={active} />}
         {showAi && (
           <AiPanel sessionId={id} meta={meta} allSessions={allSessions} />
+        )}
+        {showTools && !disconnected && (
+          <ToolsPanel
+            key={tool}
+            sessionId={id}
+            tool={tool}
+            active={active}
+            onClose={onToggleTools}
+          />
+        )}
+        {!disconnected && (
+          <ToolRail open={showTools ? tool : null} onPick={pickTool} />
         )}
       </div>
       <ComposeBar sessionId={id} disabled={disconnected} />

@@ -103,6 +103,49 @@ pub struct SessionMaps {
 pub struct SshSessions {
     counter: AtomicU32,
     pub maps: Arc<SessionMaps>,
+    /// connect_id -> abort signal for connects still in their handshake
+    connect_cancels: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+}
+
+/// The error a connect aborted by `ssh_connect_cancel` ends with; the
+/// frontend treats it as "nothing to report".
+pub const CONNECT_CANCELLED: &str = "connect cancelled";
+
+/// Start a session that `ssh_connect_cancel(connect_id)` can abort while
+/// it's still connecting. Dropping the connect future closes its socket,
+/// so nothing lingers. `start_session`'s only wait is the handshake, so
+/// an abort can't land half-way through registering a session.
+pub async fn start_session_cancellable(
+    app: AppHandle,
+    sessions: &SshSessions,
+    specs: &[ConnectSpec],
+    connect_id: Option<String>,
+) -> Result<u32, ConnectError> {
+    let Some(cid) = connect_id else {
+        return start_session(app, sessions, specs).await;
+    };
+    let notify = Arc::new(tokio::sync::Notify::new());
+    sessions
+        .connect_cancels
+        .lock()
+        .unwrap()
+        .insert(cid.clone(), Arc::clone(&notify));
+    let result = tokio::select! {
+        r = start_session(app, sessions, specs) => r,
+        _ = notify.notified() => Err(ConnectError::other(CONNECT_CANCELLED)),
+    };
+    sessions.connect_cancels.lock().unwrap().remove(&cid);
+    result
+}
+
+/// Abort a connect started with this `connect_id`, if it's still going.
+#[tauri::command]
+pub fn ssh_connect_cancel(state: State<'_, SshSessions>, connect_id: String) {
+    if let Some(n) = state.connect_cancels.lock().unwrap().get(&connect_id) {
+        // notify_one stores a permit, so a cancel that races ahead of
+        // the select still lands
+        n.notify_one();
+    }
 }
 
 fn known_hosts_file() -> Result<PathBuf, String> {
@@ -763,6 +806,7 @@ pub async fn ssh_connect(
     key_path: Option<String>,
     jump_id: Option<String>,
     agent_forward: Option<bool>,
+    connect_id: Option<String>,
 ) -> Result<u32, ConnectError> {
     let target = ConnectSpec {
         host,
@@ -773,7 +817,7 @@ pub async fn ssh_connect(
         agent_forward: agent_forward.unwrap_or(false),
     };
     let specs = crate::connections::resolve_chain(&lock, target, jump_id)?;
-    start_session(app, &state, &specs).await
+    start_session_cancellable(app, &state, &specs, connect_id).await
 }
 
 fn send_cmd(state: &State<'_, SshSessions>, id: u32, cmd: TermCmd) -> Result<(), String> {

@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod sftp;
 pub mod ssh;
 pub mod sshconfig;
+pub mod tools;
 pub mod vault;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -28,6 +29,7 @@ pub fn run() {
         .manage(diskusage::DiskScans::default())
         .invoke_handler(tauri::generate_handler![
             ssh::ssh_connect,
+            ssh::ssh_connect_cancel,
             ssh::ssh_write,
             ssh::ssh_send_saved_password,
             ssh::ssh_resize,
@@ -64,6 +66,7 @@ pub fn run() {
             s3::s3_download,
             s3::s3_delete,
             s3::s3_rename,
+            s3::s3_mkdir,
             s3::s3_list_buckets,
             s3::s3_create_bucket,
             s3::s3_presign,
@@ -102,6 +105,8 @@ pub fn run() {
             diskusage::disk_scan_cancel,
             diskusage::disk_delete,
             diskusage::disk_cleanup,
+            tools::server_tool_query,
+            tools::server_tool_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

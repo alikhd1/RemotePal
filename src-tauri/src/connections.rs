@@ -225,6 +225,7 @@ pub async fn ssh_connect_saved(
     forwards: State<'_, crate::forwards::Forwards>,
     lock: State<'_, StoreLock>,
     id: String,
+    connect_id: Option<String>,
 ) -> Result<u32, ConnectError> {
     let (target, jump, saved_forwards) = {
         let _guard = lock.0.lock().unwrap();
@@ -235,7 +236,7 @@ pub async fn ssh_connect_saved(
         (spec_from_saved(&conn)?, conn.jump, conn.forwards)
     };
     let specs = resolve_chain(&lock, target, Some(jump))?;
-    let session_id = ssh::start_session(app, &sessions, &specs).await?;
+    let session_id = ssh::start_session_cancellable(app, &sessions, &specs, connect_id).await?;
     // auto-start pinned forwards; individual failures (port in use)
     // are non-fatal — the Forwards panel shows what actually started
     for fwd in saved_forwards {

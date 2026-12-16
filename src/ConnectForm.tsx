@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -78,6 +78,9 @@ function asHostKeyIssue(err: unknown): HostKeyIssue | null {
   return null;
 }
 
+/** the error a connect ends with when the user cancelled it (ssh.rs) */
+const CONNECT_CANCELLED = "connect cancelled";
+
 function errMessage(err: unknown): string {
   if (err && typeof err === "object" && "message" in err) {
     return String((err as { message: unknown }).message);
@@ -140,6 +143,8 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+  /// id of the connect in flight, for ssh_connect_cancel
+  const connectIdRef = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<{
@@ -210,6 +215,18 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
       .catch(() => {});
   }
 
+  function newConnectId(): string {
+    const id = `conn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    connectIdRef.current = id;
+    return id;
+  }
+
+  /** Abort the connect in flight; it then fails quietly. */
+  function cancelConnect() {
+    const id = connectIdRef.current;
+    if (id) invoke("ssh_connect_cancel", { connectId: id }).catch(() => {});
+  }
+
   async function connectSaved(
     c: SavedConnection,
     opts?: { openFiles?: boolean },
@@ -219,7 +236,10 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
     setError(null);
     setNotice(null);
     try {
-      const id = await invoke<number>("ssh_connect_saved", { id: c.id });
+      const id = await invoke<number>("ssh_connect_saved", {
+        id: c.id,
+        connectId: newConnectId(),
+      });
       onConnected(
         id,
         c.name || `${c.user}@${c.host}`,
@@ -237,10 +257,11 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
       const issue = asHostKeyIssue(err);
       if (issue) {
         setHostKeyPrompt({ issue, retry: () => connectSaved(c) });
-      } else {
+      } else if (errMessage(err) !== CONNECT_CANCELLED) {
         setError(`${c.name}: ${errMessage(err)}`);
       }
     } finally {
+      connectIdRef.current = null;
       setBusyId(null);
     }
   }
@@ -498,6 +519,7 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
         keyPath: keyPath || null,
         jumpId: jump || null,
         agentForward,
+        connectId: newConnectId(),
       });
       onConnected(
         id,
@@ -523,10 +545,11 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
       const issue = asHostKeyIssue(err);
       if (issue) {
         setHostKeyPrompt({ issue, retry: () => doConnect() });
-      } else {
+      } else if (errMessage(err) !== CONNECT_CANCELLED) {
         setError(errMessage(err));
       }
     } finally {
+      connectIdRef.current = null;
       setConnecting(false);
     }
   }
@@ -636,7 +659,21 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
             </span>
           )}
         </div>
-        <span className="host-actions">
+        <span className={"host-actions" + (busy ? " busy" : "")}>
+          {busy ? (
+            <button
+              type="button"
+              className="host-cancel"
+              title="Stop connecting"
+              onClick={(e) => {
+                e.stopPropagation();
+                cancelConnect();
+              }}
+            >
+              <X size={13} /> Cancel
+            </button>
+          ) : (
+          <>
           <button
             type="button"
             title="Edit"
@@ -661,6 +698,8 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
           >
             {confirmDeleteId === c.id ? "sure?" : <Trash2 size={13} />}
           </button>
+          </>
+          )}
         </span>
       </Tag>
     );
@@ -1078,13 +1117,20 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
               >
                 Save without connecting
               </button>
-              <button
-                type="submit"
-                className="primary-btn"
-                disabled={connecting}
-              >
-                {connecting ? "Connecting…" : "Connect"}
-              </button>
+              {connecting ? (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  title="Stop connecting"
+                  onClick={cancelConnect}
+                >
+                  <X size={14} /> Cancel connecting
+                </button>
+              ) : (
+                <button type="submit" className="primary-btn">
+                  Connect
+                </button>
+              )}
             </div>
           </form>
         </div>

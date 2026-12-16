@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { FileText, Folder } from "lucide-react";
+import { FileText, Folder, FolderPlus } from "lucide-react";
 import ContextMenu, { type MenuItem } from "./ContextMenu";
 import {
   clipForBucket,
@@ -74,7 +74,7 @@ function S3Browser({ storageId, active }: Props) {
   // navigating hits the network; without this the pane just sat still
   const [loading, setLoading] = useState(false);
   const [inputMode, setInputMode] = useState<
-    "rename" | "mkbucket" | "targz" | null
+    "rename" | "mkbucket" | "mkdir" | "targz" | null
   >(
     null,
   );
@@ -532,14 +532,17 @@ function S3Browser({ storageId, active }: Props) {
             label: "Copy download link (1 h)",
             onClick: () => copyLink(singleRow),
           },
-          {
-            label: "Rename…",
-            onClick: () => {
-              setInputMode("rename");
-              setInputValue(singleRow.name);
-            },
-          },
         );
+      }
+      if (singleRow) {
+        items.push({
+          label: "Rename…",
+          onClick: () => {
+            setConfirmDelete(false);
+            setInputMode("rename");
+            setInputValue(singleRow.name);
+          },
+        });
       }
       items.push(
         { label: "", separator: true },
@@ -583,6 +586,7 @@ function S3Browser({ storageId, active }: Props) {
       );
     }
     items.push(
+      { label: "New folder…", onClick: startMkdir },
       { label: "Upload files…", onClick: upload },
       { label: "", separator: true },
       { label: "Sync local folder here…", onClick: () => syncFolder(false) },
@@ -597,9 +601,32 @@ function S3Browser({ storageId, active }: Props) {
     return items;
   }
 
+  function startMkdir() {
+    setConfirmDelete(false);
+    setInputMode("mkdir");
+    setInputValue("");
+  }
+
   async function submitInput(e: React.FormEvent) {
     e.preventDefault();
     if (!inputValue.trim()) return;
+    if (inputMode === "mkdir") {
+      try {
+        const key = await invoke<string>("s3_mkdir", {
+          id: storageId,
+          bucket: bucketRef.current,
+          prefix: prefixRef.current,
+          name: inputValue.trim(),
+        });
+        setInputMode(null);
+        setInputValue("");
+        flashNotice(`Created ${key}`);
+        await load(prefixRef.current);
+      } catch (err) {
+        setError(String(err));
+      }
+      return;
+    }
     if (inputMode === "mkbucket") {
       try {
         await invoke("s3_create_bucket", {
@@ -634,18 +661,29 @@ function S3Browser({ storageId, active }: Props) {
       }
       return;
     }
-    if (!singleRow || singleRow.isFolder) return;
+    if (!singleRow) return;
+    const newName = inputValue.trim().replace(/^\/+|\/+$/g, "");
+    if (!newName || newName === singleRow.name) {
+      setInputMode(null);
+      return;
+    }
+    setLoading(true);
     try {
       await invoke("s3_rename", {
         id: storageId,
         bucket: bucketRef.current,
         from: singleRow.id,
-        to: prefix + inputValue.trim(),
+        // a folder is a prefix: its new id ends in / like the old one
+        to: prefix + newName + (singleRow.isFolder ? "/" : ""),
       });
       setInputMode(null);
-      load(prefix);
+      setInputValue("");
+      flashNotice(`Renamed to ${newName}`);
+      await load(prefix);
     } catch (err) {
       setError(String(err));
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -676,6 +714,11 @@ function S3Browser({ storageId, active }: Props) {
         >
           {bucket === null ? "(buckets)" : `${bucket}/${prefix}`}
         </div>
+        {bucket !== null && (
+          <button type="button" title="New folder" onClick={startMkdir}>
+            <FolderPlus size={14} />
+          </button>
+        )}
         <button
           type="button"
           title="Refresh"
@@ -712,7 +755,9 @@ function S3Browser({ storageId, active }: Props) {
             placeholder={
               inputMode === "mkbucket"
                 ? "new bucket name"
-                : inputMode === "targz"
+                : inputMode === "mkdir"
+                  ? "new folder name"
+                  : inputMode === "targz"
                   ? "archive name (.tar.gz added)"
                   : "new name"
             }

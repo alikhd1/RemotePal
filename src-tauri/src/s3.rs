@@ -947,15 +947,88 @@ pub async fn s3_delete(id: String, bucket: Option<String>, key: String, is_prefi
 #[tauri::command]
 pub async fn s3_rename(id: String, bucket: Option<String>, from: String, to: String) -> Result<(), String> {
     let bucket = bucket_for(&id, bucket.as_deref())?;
-    bucket
-        .copy_object_internal(&from, &to)
-        .await
-        .map_err(|e| e.to_string())?;
-    bucket
-        .delete_object(&from)
-        .await
-        .map_err(|e| e.to_string())?;
+    if from == to {
+        return Ok(());
+    }
+    if from.ends_with('/') {
+        // a folder is only a key prefix: move every object under it
+        let to = if to.ends_with('/') { to } else { format!("{to}/") };
+        if to.starts_with(from.as_str()) {
+            return Err(format!("cannot move {from} into itself"));
+        }
+        let pages = bucket.list(from.clone(), None).await.map_err(|e| e.to_string())?;
+        for page in pages {
+            for obj in page.contents {
+                let rel = obj.key.strip_prefix(from.as_str()).unwrap_or(&obj.key);
+                copy_checked(&bucket, &obj.key, &format!("{to}{rel}")).await?;
+                delete_checked(&bucket, &obj.key).await?;
+            }
+        }
+        return Ok(());
+    }
+    copy_checked(&bucket, &from, &to).await?;
+    delete_checked(&bucket, &from).await?;
     Ok(())
+}
+
+/// Percent-encode a key for the x-amz-copy-source header: S3 wants it
+/// URL-encoded, and the library sends it raw, so names with spaces or
+/// non-ASCII letters failed to copy. `/` stays as the separator.
+fn encode_copy_source(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Server-side copy that fails when S3 says no. The library is built
+/// without `fail-on-err`, so an error status comes back as Ok(status);
+/// callers that delete the source after a copy (rename, move) must never
+/// take that for success, or the object is simply gone.
+async fn copy_checked(bucket: &Bucket, from: &str, to: &str) -> Result<(), String> {
+    let status = bucket
+        .copy_object_internal(encode_copy_source(from), to)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("copying {from} failed (S3 returned {status})"));
+    }
+    Ok(())
+}
+
+async fn delete_checked(bucket: &Bucket, key: &str) -> Result<(), String> {
+    let res = bucket.delete_object(key).await.map_err(|e| e.to_string())?;
+    let status = res.status_code();
+    if !(200..300).contains(&status) {
+        return Err(format!("deleting {key} failed (S3 returned {status})"));
+    }
+    Ok(())
+}
+
+/// Make an empty "folder": S3 has no folders, so this is the zero-byte
+/// `prefix/` marker object that S3 consoles and this browser list as one.
+#[tauri::command]
+pub async fn s3_mkdir(id: String, bucket: Option<String>, prefix: String, name: String) -> Result<String, String> {
+    let name = name.trim().trim_matches('/');
+    if name.is_empty() {
+        return Err("folder name is empty".into());
+    }
+    if name.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err("use a plain folder name".into());
+    }
+    let bucket = bucket_for(&id, bucket.as_deref())?;
+    let key = format!("{prefix}{name}/");
+    let res = bucket.put_object(&key, &[]).await.map_err(|e| e.to_string())?;
+    let status = res.status_code();
+    if !(200..300).contains(&status) {
+        return Err(format!("creating {key} failed (S3 returned {status})"));
+    }
+    Ok(key)
 }
 
 /// Copy (or move) objects and prefixes into `dest_prefix`. S3 copies
@@ -992,15 +1065,9 @@ pub async fn s3_copy(
                     if to == obj.key {
                         continue;
                     }
-                    bucket
-                        .copy_object_internal(&obj.key, &to)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    copy_checked(&bucket, &obj.key, &to).await?;
                     if move_items {
-                        bucket
-                            .delete_object(&obj.key)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        delete_checked(&bucket, &obj.key).await?;
                     }
                     copied += 1;
                 }
@@ -1011,15 +1078,9 @@ pub async fn s3_copy(
             if &to == src {
                 continue; // already here
             }
-            bucket
-                .copy_object_internal(src, &to)
-                .await
-                .map_err(|e| e.to_string())?;
+            copy_checked(&bucket, src, &to).await?;
             if move_items {
-                bucket
-                    .delete_object(src)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                delete_checked(&bucket, src).await?;
             }
             copied += 1;
         }
@@ -1366,6 +1427,13 @@ pub async fn s3_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_source_is_url_encoded() {
+        assert_eq!(encode_copy_source("a/b c.txt"), "a/b%20c.txt");
+        assert_eq!(encode_copy_source("dir/گزارش.pdf"), "dir/%DA%AF%D8%B2%D8%A7%D8%B1%D8%B4.pdf");
+        assert_eq!(encode_copy_source("x+y&z"), "x%2By%26z");
+    }
 
     #[test]
     fn endpoint_already_naming_the_bucket_is_detected() {
