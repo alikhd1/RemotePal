@@ -65,6 +65,36 @@ $D network ls --format 'network {{json .}}' 2>/dev/null
 const NETWORK: &str = r#"(sudo -n ss -tunapH 2>/dev/null || ss -tunapH 2>/dev/null) | head -n 2000
 "#;
 
+/// vnstat history. Always the per-interface yearly totals (small: picks
+/// the interface); with an interface named in $1, also its 5-minute
+/// (24 h), hourly (48 h), daily (31 d) and monthly (12 m) JSON.
+const TRAFFIC: &str = r#"if ! command -v vnstat >/dev/null 2>&1; then echo "novnstat"; exit 0; fi
+echo "Y $(vnstat --json y 1 2>/dev/null | tr -d '\n')"
+if [ -n "$1" ]; then
+  echo "F $(vnstat -i "$1" --json f 288 2>/dev/null | tr -d '\n')"
+  echo "H $(vnstat -i "$1" --json h 48 2>/dev/null | tr -d '\n')"
+  echo "D $(vnstat -i "$1" --json d 31 2>/dev/null | tr -d '\n')"
+  echo "M $(vnstat -i "$1" --json m 12 2>/dev/null | tr -d '\n')"
+fi
+"#;
+
+/// nethogs: KB/s sent and received per program, from the last of three
+/// one-second samples (the first is always empty). Needs root.
+const BANDWIDTH: &str = r#"NH=$(command -v nethogs 2>/dev/null || { [ -x /usr/sbin/nethogs ] && echo /usr/sbin/nethogs; })
+if [ -z "$NH" ]; then echo "nonethogs"; exit 0; fi
+if [ "$(id -u)" != 0 ] && [ -z "$S" ]; then echo "noaccess"; exit 0; fi
+$S timeout 12 "$NH" -t -c 3 -d 1 2>/dev/null | awk '/^Refreshing:/{b=""; next} NF{b=b "P\t" $0 "\n"} END{printf "%s", b}'
+echo "done"
+"#;
+
+/// Interface names as vnstat and the kernel use them.
+fn valid_iface(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._@:-".contains(c))
+}
+
 fn script_for(tool: &str) -> Option<String> {
     let body = match tool {
         "monitor" => MONITOR,
@@ -72,6 +102,8 @@ fn script_for(tool: &str) -> Option<String> {
         "services" => SERVICES,
         "docker" => DOCKER,
         "network" => NETWORK,
+        "traffic" => TRAFFIC,
+        "bandwidth" => return Some(format!("{SUDO_PRELUDE}{BANDWIDTH}")),
         _ => return None,
     };
     Some(body.to_string())
@@ -101,9 +133,15 @@ pub async fn server_tool_query(
     state: State<'_, SshSessions>,
     id: u32,
     tool: String,
+    arg: Option<String>,
 ) -> Result<ToolOutput, String> {
     let script = script_for(&tool).ok_or("unknown tool")?;
-    run(&state, id, &format!("sh -c {}", crate::sftp::sh_quote(&script)), 20).await
+    let arg = arg.unwrap_or_default();
+    if !arg.is_empty() && (tool != "traffic" || !valid_iface(&arg)) {
+        return Err("bad argument".into());
+    }
+    let q = crate::sftp::sh_quote;
+    run(&state, id, &format!("sh -c {} sh {}", q(&script), q(&arg)), 20).await
 }
 
 fn valid_pid(s: &str) -> bool {
@@ -244,9 +282,20 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_script() {
-        for t in ["monitor", "processes", "services", "docker", "network"] {
+        for t in ["monitor", "processes", "services", "docker", "network", "traffic", "bandwidth"] {
             assert!(script_for(t).is_some());
         }
         assert!(script_for("bogus").is_none());
+        assert!(script_for("bandwidth").unwrap().contains("S=\"sudo -n\""));
+    }
+
+    #[test]
+    fn iface_names_are_checked() {
+        for ok in ["eno1", "eth0", "br-66cdaf776ce2", "veth1a2b@if5", "wlp2s0.100"] {
+            assert!(valid_iface(ok), "{ok}");
+        }
+        for bad in ["", "-i", "a b", "eth0;rm", "$(x)", "a/b", &"x".repeat(33)] {
+            assert!(!valid_iface(bad), "{bad}");
+        }
     }
 }

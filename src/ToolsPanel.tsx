@@ -1,5 +1,5 @@
 // Right-sidebar server tools for the terminal's own connection:
-// Monitor, Processes, Services, Docker and Network. The backend runs a
+// Monitor, Processes, Services, Docker, Network and Traffic. The backend runs a
 // fixed read script per tool (`server_tool_query`) and a short list of
 // checked actions (`server_tool_action`); everything here is parsing
 // and presentation. Polling stops while the tab is hidden.
@@ -8,6 +8,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
+  ChartColumn,
   ChevronDown,
   ChevronRight,
   Container,
@@ -36,7 +39,7 @@ interface ToolOutput {
   stderr: string;
 }
 
-export type ToolKey = "monitor" | "processes" | "services" | "docker" | "network";
+export type ToolKey = "monitor" | "processes" | "services" | "docker" | "network" | "traffic";
 
 export const TOOLS: { key: ToolKey; label: string; icon: typeof Activity }[] = [
   { key: "monitor", label: "Monitor", icon: Activity },
@@ -44,6 +47,7 @@ export const TOOLS: { key: ToolKey; label: string; icon: typeof Activity }[] = [
   { key: "services", label: "Services", icon: Settings2 },
   { key: "docker", label: "Docker", icon: Container },
   { key: "network", label: "Network", icon: Network },
+  { key: "traffic", label: "Traffic", icon: ChartColumn },
 ];
 
 interface Props {
@@ -165,31 +169,48 @@ function ConfirmButton({
 }
 
 /** Fetch one tool's raw output, every `everyMs` while `active`. */
-function useTool(sessionId: number, tool: ToolKey, active: boolean, everyMs: number | null) {
+function useTool(
+  sessionId: number,
+  tool: string,
+  active: boolean,
+  everyMs: number | null,
+  /** the traffic tool's interface */
+  arg?: string,
+) {
   const [out, setOut] = useState<ToolOutput | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [at, setAt] = useState(0);
+  // only the newest request's answer counts; timed polls skip while one
+  // is still out (nethogs takes a few seconds)
+  const seq = useRef(0);
+  const inFlight = useRef(0);
 
   const refresh = useCallback(async () => {
+    const n = ++seq.current;
+    inFlight.current++;
     setLoading(true);
     try {
-      const o = await invoke<ToolOutput>("server_tool_query", { id: sessionId, tool });
+      const o = await invoke<ToolOutput>("server_tool_query", { id: sessionId, tool, arg: arg ?? null });
+      if (n !== seq.current) return;
       setOut(o);
       setAt(Date.now());
       setError(null);
     } catch (e) {
-      setError(String(e));
+      if (n === seq.current) setError(String(e));
     } finally {
-      setLoading(false);
+      inFlight.current--;
+      if (n === seq.current) setLoading(false);
     }
-  }, [sessionId, tool]);
+  }, [sessionId, tool, arg]);
 
   useEffect(() => {
     if (!active) return;
     refresh();
     if (everyMs === null) return;
-    const t = setInterval(refresh, everyMs);
+    const t = setInterval(() => {
+      if (inFlight.current === 0) refresh();
+    }, everyMs);
     return () => clearInterval(t);
   }, [active, everyMs, refresh]);
 
@@ -1261,9 +1282,461 @@ function ToolsPanel({ sessionId, tool, active, onClose }: Props) {
         {tool === "services" && <ServicesTool sessionId={sessionId} active={active} />}
         {tool === "docker" && <DockerTool sessionId={sessionId} active={active} />}
         {tool === "network" && <NetworkTool sessionId={sessionId} active={active} />}
+        {tool === "traffic" && <TrafficTool sessionId={sessionId} active={active} />}
       </div>
     </div>
   );
 }
 
 export default ToolsPanel;
+
+// ---------- traffic: vnstat history + nethogs per program ----------
+
+export interface VnPoint {
+  /** what the hover shows, in the server's local time */
+  label: string;
+  /** short axis label */
+  tick: string;
+  rx: number;
+  tx: number;
+}
+
+export interface VnIface {
+  name: string;
+  rx: number;
+  tx: number;
+}
+
+export interface TrafficData {
+  missing: boolean;
+  ifaces: VnIface[];
+  ranges: Partial<Record<RangeKey, VnPoint[]>>;
+}
+
+type RangeKey = "f" | "h" | "d" | "m";
+
+const RANGES: { key: RangeKey; label: string; json: string; title: string }[] = [
+  { key: "f", label: "24 h", json: "fiveminute", title: "Last 24 hours, per 5 minutes" },
+  { key: "h", label: "48 h", json: "hour", title: "Last 48 hours, per hour" },
+  { key: "d", label: "30 days", json: "day", title: "Last 31 days, per day" },
+  { key: "m", label: "12 months", json: "month", title: "Last 12 months, per month" },
+];
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+interface VnEntry {
+  date: { year: number; month: number; day?: number };
+  time?: { hour: number; minute: number };
+  timestamp: number;
+  rx: number;
+  tx: number;
+}
+
+function vnLabel(e: VnEntry, k: RangeKey): { label: string; tick: string } {
+  const d = e.date;
+  const day = `${d.day ?? 1} ${MONTHS[d.month - 1] ?? "?"}`;
+  const hm = e.time ? `${pad2(e.time.hour)}:${pad2(e.time.minute)}` : "";
+  if (k === "m") return { label: `${MONTHS[d.month - 1]} ${d.year}`, tick: MONTHS[d.month - 1] ?? "" };
+  if (k === "d") return { label: `${day} ${d.year}`, tick: day };
+  return { label: `${day}, ${hm}`, tick: k === "h" ? `${pad2(e.time?.hour ?? 0)}:00` : hm };
+}
+
+/** Even slots for the 5-minute and hourly views: vnstat leaves out the
+ *  intervals it has nothing for, and a chart with holes squeezed out
+ *  reads wrong. */
+function fillGaps(entries: VnEntry[], step: number, want: number, k: RangeKey): VnPoint[] {
+  if (entries.length === 0) return [];
+  const byTs = new Map(entries.map((e) => [e.timestamp, e]));
+  const last = entries[entries.length - 1].timestamp;
+  const out: VnPoint[] = [];
+  for (let i = want - 1; i >= 0; i--) {
+    const ts = last - i * step;
+    const e = byTs.get(ts);
+    if (e) {
+      out.push({ ...vnLabel(e, k), rx: e.rx, tx: e.tx });
+    } else if (ts >= entries[0].timestamp) {
+      // a hole inside the data: label it from its neighbour's clock
+      const ref = entries[0];
+      const off = (ts - ref.timestamp) / 60;
+      const mins = (ref.time ? ref.time.hour * 60 + ref.time.minute : 0) + off;
+      const hh = Math.floor(((mins % 1440) + 1440) % 1440 / 60);
+      const mm = Math.floor(((mins % 60) + 60) % 60);
+      const hm = `${pad2(hh)}:${pad2(mm)}`;
+      out.push({ label: hm, tick: k === "h" ? `${pad2(hh)}:00` : hm, rx: 0, tx: 0 });
+    }
+  }
+  return out;
+}
+
+export function parseTraffic(stdout: string): TrafficData {
+  const res: TrafficData = { missing: false, ifaces: [], ranges: {} };
+  for (const line of stdout.split("\n")) {
+    if (line.trim() === "novnstat") res.missing = true;
+    const tag = line.slice(0, 1);
+    const body = line.slice(2).trim();
+    if (!body.startsWith("{")) continue;
+    let j: { interfaces?: { name: string; traffic: Record<string, unknown> & { total?: { rx: number; tx: number } } }[] };
+    try {
+      j = JSON.parse(body);
+    } catch {
+      continue;
+    }
+    const list = j.interfaces ?? [];
+    if (tag === "Y") {
+      res.ifaces = list.map((i) => ({
+        name: i.name,
+        rx: i.traffic.total?.rx ?? 0,
+        tx: i.traffic.total?.tx ?? 0,
+      }));
+      continue;
+    }
+    const r = RANGES.find((x) => x.key.toUpperCase() === tag);
+    if (!r || list.length === 0) continue;
+    const raw = ((list[0].traffic[r.json] as VnEntry[] | undefined) ?? [])
+      .slice()
+      .sort((a, b) => a.timestamp - b.timestamp);
+    res.ranges[r.key] =
+      r.key === "f"
+        ? fillGaps(raw, 300, 288, "f")
+        : r.key === "h"
+          ? fillGaps(raw, 3600, 48, "h")
+          : raw.map((e) => ({ ...vnLabel(e, r.key), rx: e.rx, tx: e.tx }));
+  }
+  return res;
+}
+
+export interface HogRow {
+  name: string;
+  /** the full program as nethogs gives it */
+  program: string;
+  pid: number;
+  uid: number;
+  /** bytes per second */
+  sent: number;
+  recv: number;
+}
+
+export interface HogData {
+  missing: boolean;
+  noAccess: boolean;
+  rows: HogRow[];
+}
+
+/** nethogs -t lines, "P\t<program>/<pid>/<uid>\t<sent KB/s>\t<recv KB/s>".
+ *  The program itself may hold slashes, so pid and uid come off the end. */
+export function parseHogs(stdout: string): HogData {
+  const res: HogData = { missing: false, noAccess: false, rows: [] };
+  for (const line of stdout.split("\n")) {
+    const t = line.trim();
+    if (t === "nonethogs") res.missing = true;
+    if (t === "noaccess") res.noAccess = true;
+    if (!line.startsWith("P\t")) continue;
+    const [, who, s, r] = line.split("\t");
+    if (!who) continue;
+    const parts = who.split("/");
+    const uid = Number(parts.pop());
+    const pid = Number(parts.pop());
+    const program = parts.join("/");
+    let name = program;
+    if (/^unknown /.test(program)) name = `Unattributed ${program.slice(8)}`;
+    else if (program.includes("/") && !program.includes(" ")) name = program.split("/").filter(Boolean).pop() ?? program;
+    res.rows.push({
+      name,
+      program,
+      pid: isFinite(pid) ? pid : 0,
+      uid: isFinite(uid) ? uid : 0,
+      sent: (Number(s) || 0) * 1024,
+      recv: (Number(r) || 0) * 1024,
+    });
+  }
+  res.rows.sort((a, b) => b.sent + b.recv - (a.sent + a.recv));
+  return res;
+}
+
+const RX_COLOR = "var(--accent)";
+const TX_COLOR = "#c678dd";
+
+/** Download above the axis, upload below it, one column per interval. */
+function TrafficChart({ points, total }: { points: VnPoint[]; total: { rx: number; tx: number } }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const ref = useRef<SVGSVGElement>(null);
+  const n = points.length;
+  const maxRx = Math.max(1, ...points.map((p) => p.rx));
+  const maxTx = Math.max(1, ...points.map((p) => p.tx));
+  // one scale for both halves, so a tall bar means the same either side
+  const max = Math.max(maxRx, maxTx);
+  const W = 1000;
+  const H = 160;
+  const mid = H / 2;
+  const bw = W / Math.max(n, 1);
+  const gap = n > 100 ? 0 : bw * 0.18;
+  const h = (v: number) => (v / max) * (mid - 4);
+  const ticks = n > 1 ? [0, Math.floor((n - 1) / 2), n - 1] : [0];
+
+  function onMove(e: React.MouseEvent) {
+    const r = ref.current?.getBoundingClientRect();
+    if (!r || n === 0) return;
+    const i = Math.floor(((e.clientX - r.left) / r.width) * n);
+    setHover(Math.max(0, Math.min(n - 1, i)));
+  }
+
+  const hp = hover !== null ? points[hover] : null;
+  return (
+    <div className="tr-chart">
+      <div className="tr-chart-info">
+        {hp ? (
+          <>
+            <span className="tl-dim">{hp.label}</span>
+            <span style={{ color: RX_COLOR }}>
+              <ArrowDown size={9} strokeWidth={2.5} /> {fmtBytes(hp.rx)}
+            </span>
+            <span style={{ color: TX_COLOR }}>
+              <ArrowUp size={9} strokeWidth={2.5} /> {fmtBytes(hp.tx)}
+            </span>
+          </>
+        ) : (
+          <span className="tl-dim">
+            In view ↓ {fmtBytes(total.rx)} · ↑ {fmtBytes(total.tx)} · peak {fmtBytes(max)}
+          </span>
+        )}
+      </div>
+      <svg
+        ref={ref}
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        onMouseMove={onMove}
+        onMouseLeave={() => setHover(null)}
+      >
+        {hover !== null && (
+          <rect x={hover * bw} y={0} width={bw} height={H} fill="rgba(255,255,255,0.07)" />
+        )}
+        {points.map((p, i) => (
+          <g key={i}>
+            {p.rx > 0 && (
+              <rect x={i * bw + gap / 2} y={mid - h(p.rx)} width={Math.max(bw - gap, 0.8)} height={h(p.rx)} fill={RX_COLOR} />
+            )}
+            {p.tx > 0 && (
+              <rect x={i * bw + gap / 2} y={mid} width={Math.max(bw - gap, 0.8)} height={h(p.tx)} fill={TX_COLOR} />
+            )}
+          </g>
+        ))}
+        <line x1={0} x2={W} y1={mid} y2={mid} stroke="var(--border)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+      </svg>
+      <div className="tr-ticks">
+        {ticks.map((i) => (
+          <span key={i}>{points[i]?.tick}</span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** A small running chart of the per-program totals seen this session. */
+function Sparkline({ hist }: { hist: { rx: number; tx: number }[] }) {
+  const W = 300;
+  const H = 40;
+  const max = Math.max(1, ...hist.map((p) => Math.max(p.rx, p.tx)));
+  const pts = (k: "rx" | "tx") =>
+    hist
+      .map((p, i) => `${(i / Math.max(hist.length - 1, 1)) * W},${H - (p[k] / max) * (H - 3) - 1}`)
+      .join(" ");
+  if (hist.length < 2) return null;
+  return (
+    <svg className="tr-spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+      <polyline points={pts("rx")} fill="none" stroke={RX_COLOR} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+      <polyline points={pts("tx")} fill="none" stroke={TX_COLOR} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+function LivePrograms({ sessionId, active }: { sessionId: number; active: boolean }) {
+  const { out, error, loading, refresh } = useTool(sessionId, "bandwidth", active, 5000);
+  const data = useMemo(() => (out ? parseHogs(out.stdout) : null), [out]);
+  const [hist, setHist] = useState<{ rx: number; tx: number }[]>([]);
+  useEffect(() => {
+    if (!data || data.missing || data.noAccess) return;
+    const rx = data.rows.reduce((a, r) => a + r.recv, 0);
+    const tx = data.rows.reduce((a, r) => a + r.sent, 0);
+    setHist((h) => [...h.slice(-59), { rx, tx }]);
+  }, [data]);
+
+  const rows = (data?.rows ?? []).filter((r) => r.sent + r.recv > 0);
+  const top = Math.max(1, ...rows.map((r) => r.sent + r.recv));
+  const totRx = rows.reduce((a, r) => a + r.recv, 0);
+  const totTx = rows.reduce((a, r) => a + r.sent, 0);
+
+  return (
+    <div className="tl-card">
+      <h4>
+        <Activity size={13} /> Live, per program
+        <span className="tl-right tl-dim tl-small">nethogs · every 5 s</span>
+        <button type="button" className="tl-btn" title="Refresh" onClick={refresh} disabled={loading}>
+          {loading ? <Loader2 size={12} className="du-spin" /> : <RefreshCw size={12} />}
+        </button>
+      </h4>
+      {error && <div className="tl-err">{error}</div>}
+      {data?.missing && (
+        <div className="tl-dim tl-small">
+          nethogs isn't installed. Install it with <code>sudo apt install nethogs</code>.
+        </div>
+      )}
+      {data?.noAccess && (
+        <div className="tl-dim tl-small">
+          nethogs needs root. Log in as root, or allow passwordless sudo for this user.
+        </div>
+      )}
+      {data && !data.missing && !data.noAccess && (
+        <>
+          <div className="tr-totals">
+            <span style={{ color: RX_COLOR }}>
+              <ArrowDown size={10} strokeWidth={2.5} /> {fmtRate(totRx)}
+            </span>
+            <span style={{ color: TX_COLOR }}>
+              <ArrowUp size={10} strokeWidth={2.5} /> {fmtRate(totTx)}
+            </span>
+            <span className="tl-dim tl-small tl-right">{rows.length} active</span>
+          </div>
+          <Sparkline hist={hist} />
+          {rows.length === 0 && <div className="tl-dim tl-small tr-quiet">No program is sending or receiving right now.</div>}
+          {rows.map((r) => (
+            <div key={`${r.program}/${r.pid}`} className="tr-hog" title={`${r.program}\nPID ${r.pid} · UID ${r.uid}`}>
+              <div className="tl-row1">
+                <span className="tl-name">{r.name}</span>
+                <span className="tl-dim tl-small">{r.pid > 0 ? `PID ${r.pid}` : ""}</span>
+              </div>
+              <div className="tr-hog-bar">
+                <div style={{ width: `${(r.recv / top) * 100}%`, background: RX_COLOR }} />
+                <div style={{ width: `${(r.sent / top) * 100}%`, background: TX_COLOR }} />
+              </div>
+              <div className="tr-hog-rates tl-small">
+                <span style={{ color: RX_COLOR }}>
+                  <ArrowDown size={8} strokeWidth={2.5} /> {fmtRate(r.recv)}
+                </span>
+                <span style={{ color: TX_COLOR }}>
+                  <ArrowUp size={8} strokeWidth={2.5} /> {fmtRate(r.sent)}
+                </span>
+              </div>
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
+
+function History({ sessionId, active }: { sessionId: number; active: boolean }) {
+  const [iface, setIface] = useState<string>(() => localStorage.getItem(`rp.traffic.iface.${sessionId}`) ?? "");
+  const [range, setRange] = useState<RangeKey>(() => (localStorage.getItem("rp.traffic.range") as RangeKey) || "f");
+  const { out, error, loading, refresh, at } = useTool(sessionId, "traffic", active, 60000, iface || undefined);
+  const data = useMemo(() => (out ? parseTraffic(out.stdout) : null), [out]);
+
+  // first visit: the interface that has moved the most, leaving out
+  // loopback and the per-container veth pairs
+  useEffect(() => {
+    if (!data || data.ifaces.length === 0) return;
+    if (iface && data.ifaces.some((i) => i.name === iface)) return;
+    const pick =
+      [...data.ifaces]
+        .filter((i) => i.name !== "lo" && !i.name.startsWith("veth"))
+        .sort((a, b) => b.rx + b.tx - (a.rx + a.tx))[0] ?? data.ifaces[0];
+    setIface(pick.name);
+  }, [data, iface]);
+
+  useEffect(() => {
+    if (iface) localStorage.setItem(`rp.traffic.iface.${sessionId}`, iface);
+  }, [iface, sessionId]);
+  useEffect(() => {
+    localStorage.setItem("rp.traffic.range", range);
+  }, [range]);
+
+  const sel = data?.ifaces.find((i) => i.name === iface);
+  const points = data?.ranges[range] ?? [];
+  const days = data?.ranges.d ?? [];
+  const months = data?.ranges.m ?? [];
+  const today = days[days.length - 1];
+  const month = months[months.length - 1];
+  const sum = (ps: VnPoint[]) => ps.reduce((a, p) => ({ rx: a.rx + p.rx, tx: a.tx + p.tx }), { rx: 0, tx: 0 });
+  const inView = sum(points);
+  const ifaces = [...(data?.ifaces ?? [])].sort((a, b) => b.rx + b.tx - (a.rx + a.tx));
+
+  return (
+    <div className="tl-card">
+      <h4>
+        <ChartColumn size={13} /> History
+        <span className="tl-right tl-dim tl-small">vnstat{at ? ` · ${new Date(at).toLocaleTimeString()}` : ""}</span>
+        <button type="button" className="tl-btn" title="Refresh" onClick={refresh} disabled={loading}>
+          {loading ? <Loader2 size={12} className="du-spin" /> : <RefreshCw size={12} />}
+        </button>
+      </h4>
+      {error && <div className="tl-err">{error}</div>}
+      {data?.missing && (
+        <div className="tl-dim tl-small">
+          vnstat isn't installed. Install it with <code>sudo apt install vnstat</code>; it starts counting right away and
+          the charts fill in over the following hours and days.
+        </div>
+      )}
+      {data && !data.missing && (
+        <>
+          <div className="tl-selects">
+            <select value={iface} onChange={(e) => setIface(e.target.value)} title="Network interface">
+              {ifaces.map((i) => (
+                <option key={i.name} value={i.name}>
+                  {i.name} · {fmtBytes(i.rx + i.tx)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="tr-sums">
+            <div>
+              <label>Today</label>
+              <span style={{ color: RX_COLOR }}>↓ {today ? fmtBytes(today.rx) : "–"}</span>
+              <span style={{ color: TX_COLOR }}>↑ {today ? fmtBytes(today.tx) : "–"}</span>
+            </div>
+            <div>
+              <label>This month</label>
+              <span style={{ color: RX_COLOR }}>↓ {month ? fmtBytes(month.rx) : "–"}</span>
+              <span style={{ color: TX_COLOR }}>↑ {month ? fmtBytes(month.tx) : "–"}</span>
+            </div>
+            <div>
+              <label>Since counting began</label>
+              <span style={{ color: RX_COLOR }}>↓ {sel ? fmtBytes(sel.rx) : "–"}</span>
+              <span style={{ color: TX_COLOR }}>↑ {sel ? fmtBytes(sel.tx) : "–"}</span>
+            </div>
+          </div>
+          <div className="tl-seg">
+            {RANGES.map((r) => (
+              <button key={r.key} type="button" className={range === r.key ? "on" : ""} title={r.title} onClick={() => setRange(r.key)}>
+                {r.label}
+              </button>
+            ))}
+          </div>
+          {points.length > 0 ? (
+            <TrafficChart key={`${iface}-${range}`} points={points} total={inView} />
+          ) : (
+            <div className="tl-dim tl-small tr-quiet">
+              {iface ? "No data for this range yet. vnstat fills it in as time passes." : "Loading…"}
+            </div>
+          )}
+          <div className="tr-legend tl-small">
+            <span>
+              <i style={{ background: RX_COLOR }} /> Download (received)
+            </span>
+            <span>
+              <i style={{ background: TX_COLOR }} /> Upload (sent)
+            </span>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function TrafficTool({ sessionId, active }: { sessionId: number; active: boolean }) {
+  return (
+    <div className="tl-scroll">
+      <LivePrograms sessionId={sessionId} active={active} />
+      <History sessionId={sessionId} active={active} />
+    </div>
+  );
+}
