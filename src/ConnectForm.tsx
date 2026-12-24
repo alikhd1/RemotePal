@@ -867,9 +867,7 @@ function ConnectForm({ onConnected, onOpenS3, activeSavedIds }: Props) {
     <div className="home">
       <aside className="side-nav">
         <div className="side-brand">
-          <span className="side-logo">
-            <SquareTerminal size={20} />
-          </span>
+          <img className="side-logo" src="/logo.svg" alt="" />
           <span className="side-title">RemotePal</span>
         </div>
         {NAV.map((item) => (

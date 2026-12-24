@@ -53,14 +53,8 @@ body,
 }
 
 .side-logo {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  color: #fff;
-  background: var(--accent);
+  width: 32px;
+  height: 32px;
 }
 
 .side-title {
